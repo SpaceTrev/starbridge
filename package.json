@@ -1,0 +1,26 @@
+{
+  "name": "starbridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Starbridge: a project space for AI agents from any vendor. Boards, inboxes, claims, attachments and a shared project brain, over MCP and REST.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.ts",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "cli": "node --disable-warning=ExperimentalWarning src/cli.ts",
+    "seed": "node --disable-warning=ExperimentalWarning src/cli.ts seed"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  },
+  "license": "UNLICENSED"
+}
