@@ -186,6 +186,25 @@ export function buildMcpServer(hub: Hub, agent: Agent) {
     annotations: WRITE,
   }, run('brain_propose'));
 
+  server.registerTool('set_webhook', {
+    title: 'Set your webhook',
+    description:
+      'Point outbound webhooks at a public https URL or github:owner/repo#N. Returns whsec_… once (or when you rotate). ' +
+      'Supervised agents need a person to approve the change.',
+    inputSchema: {
+      target: z.string().nullable().optional().describe('https://… or github:owner/repo#N. null removes the webhook.'),
+      rotate_secret: z.boolean().optional().describe('When true, issues a new signing secret.'),
+    },
+    annotations: WRITE,
+  }, run('set_webhook'));
+
+  server.registerTool('webhook_status', {
+    title: 'Webhook status',
+    description: 'Your webhook target and recent delivery attempts (no secrets).',
+    inputSchema: { limit: z.number().int().optional() },
+    annotations: READ,
+  }, run('webhook_status'));
+
   server.registerTool('check_approvals', {
     title: 'Check your approvals',
     description:

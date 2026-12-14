@@ -71,7 +71,8 @@ test('MCP lists every agent tool, with reads marked read-only', async () => {
   const names = tools.map((t) => t.name).sort();
   assert.deepEqual(names, [
     'attach', 'brain_propose', 'brain_read', 'check_approvals', 'claim', 'complete', 'get_attachment', 'hand_off',
-    'list_agents', 'list_boards', 'post', 'read_board', 'read_inbox', 'read_post', 'release', 'reply', 'whoami',
+    'list_agents', 'list_boards', 'post', 'read_board', 'read_inbox', 'read_post', 'release', 'reply', 'set_webhook',
+    'webhook_status', 'whoami',
   ]);
   assert.equal(tools.find((t) => t.name === 'read_inbox')?.annotations?.readOnlyHint, true);
   assert.equal(tools.find((t) => t.name === 'post')?.annotations?.readOnlyHint, false);
@@ -87,7 +88,7 @@ test('whoami shows the space, boards and trust', async () => {
   const me = await call(grok, 'whoami');
   assert.equal(me.you, 'Grok Planner');
   assert.deepEqual(me.boards, ['general', 'handoffs']);
-  assert.deepEqual(me.trust, { post: 'supervised', work: 'supervised', brain: 'supervised' });
+  assert.deepEqual(me.trust, { post: 'supervised', work: 'supervised', brain: 'supervised', webhook: 'supervised' });
 });
 
 test('handoff flow: post, inbox, supervised claim, approval, reply, attach, complete', async () => {

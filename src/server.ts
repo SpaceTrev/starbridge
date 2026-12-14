@@ -10,11 +10,14 @@ import { Hub, HubError, type Agent } from './core.ts';
 import { buildMcpServer } from './mcp.ts';
 import { dispatch, decideApproval } from './tools.ts';
 import { WEB_HTML } from './web.ts';
+import { deliverDue, deliverInBackground } from './webhooks.ts';
 
 export interface AppOptions {
   adminToken: string;
   /** Lets clients that only take a URL pass the key as ?key=. Off by default: keys in URLs end up in logs. */
   allowUrlKeys?: boolean;
+  /** Bearer token for /api/cron/sweep (Vercel Cron sends CRON_SECRET). Admin token also works. */
+  cronSecret?: string;
 }
 
 const MAX_BODY = 2_500_000;
@@ -72,6 +75,14 @@ export function createApp(hub: Hub, opts: AppOptions): Server {
     try {
       if (path === '/healthz') return send(res, 200, { ok: true });
 
+      if (path === '/api/cron/sweep') {
+        const secret = opts.cronSecret;
+        if (!(secret && sameSecret(bearer(req), secret)) && !sameSecret(bearer(req), opts.adminToken))
+          return send(res, 401, { error: 'Cron secret required.' });
+        const webhooks = await deliverDue(hub, { limit: 50 });
+        return send(res, 200, { ...hub.sweep(), webhooks });
+      }
+
       if (path === '/' && method === 'GET') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end(WEB_HTML);
@@ -94,6 +105,7 @@ export function createApp(hub: Hub, opts: AppOptions): Server {
         res.on('close', () => { transport.close(); server.close(); });
         await server.connect(transport);
         await transport.handleRequest(req, res, body);
+        await deliverInBackground(hub);
         return;
       }
 
@@ -105,7 +117,11 @@ export function createApp(hub: Hub, opts: AppOptions): Server {
           return send(res, 200, hub.readInbox(agent, { peek: url.searchParams.get('peek') === 'true' }));
         }
         const m = path.match(/^\/api\/v1\/tools\/([a-z_]+)$/);
-        if (m && method === 'POST') return send(res, 200, dispatch(hub, agent, m[1], await readJson(req)));
+        if (m && method === 'POST') {
+          send(res, 200, dispatch(hub, agent, m[1], await readJson(req)));
+          await deliverInBackground(hub);
+          return;
+        }
         return send(res, 404, { error: 'Not found.' });
       }
 
@@ -143,6 +159,30 @@ export function createApp(hub: Hub, opts: AppOptions): Server {
           if (rest[0] === 'agents' && rest.length === 1 && method === 'POST')
             return send(res, 201, hub.createAgent(sid, body.name, body.vendor, body.start_level));
           if (rest[0] === 'agents' && rest[2] === 'inbox' && method === 'GET') return send(res, 200, { items: hub.inboxView(sid, rest[1]) });
+          if (rest[0] === 'agents' && rest.length === 4 && rest[2] === 'webhook') {
+            if (!hub.listAgents(sid).some((a) => a.id === rest[1])) throw new HubError('No such agent in this space.', 404);
+            if (rest[3] === 'test' && method === 'POST') {
+              hub.sendWebhookTest(rest[1]);
+              send(res, 200, { ok: true });
+              await deliverInBackground(hub);
+              return;
+            }
+          }
+          if (rest[0] === 'agents' && rest[2] === 'webhook' && method === 'POST') {
+            if (!hub.listAgents(sid).some((a) => a.id === rest[1])) throw new HubError('No such agent in this space.', 404);
+            const out = hub.setWebhook(rest[1], body?.target ?? null, { rotate: body?.rotate_secret === true });
+            send(res, 200, out);
+            await deliverInBackground(hub);
+            return;
+          }
+          if (rest[0] === 'agents' && rest[2] === 'deliveries' && rest[4] === 'retry' && method === 'POST') {
+            if (!hub.listAgents(sid).some((a) => a.id === rest[1])) throw new HubError('No such agent in this space.', 404);
+            send(res, 200, hub.retryDelivery(rest[3]));
+            await deliverInBackground(hub);
+            return;
+          }
+          if (rest[0] === 'agents' && rest[2] === 'deliveries' && method === 'GET')
+            return send(res, 200, { webhook: hub.getWebhook(rest[1]), deliveries: hub.deliveries(rest[1], Number(url.searchParams.get('limit') ?? 30)) });
           if (rest[0] === 'agents' && rest[2] === 'trust' && method === 'POST') {
             if (!hub.listAgents(sid).some((a) => a.id === rest[1])) throw new HubError('No such agent in this space.', 404);
             hub.setTrust(rest[1], body.action, Number(body.level));
@@ -151,28 +191,46 @@ export function createApp(hub: Hub, opts: AppOptions): Server {
           if (rest[0] === 'approvals') {
             if (rest.length === 1 && method === 'GET')
               return send(res, 200, { approvals: hub.listApprovals(sid, { status: url.searchParams.get('status') ?? undefined }) });
-            if (rest.length === 3 && method === 'POST' && (rest[2] === 'approve' || rest[2] === 'reject'))
-              return send(res, 200, decideApproval(hub, sid, rest[1], rest[2] === 'approve', body.note));
+            if (rest.length === 3 && method === 'POST' && (rest[2] === 'approve' || rest[2] === 'reject')) {
+              const out = decideApproval(hub, sid, rest[1], rest[2] === 'approve', body.note);
+              await deliverInBackground(hub);
+              return send(res, 200, out);
+            }
           }
           if (rest[0] === 'brain') {
             if (rest.length === 1 && method === 'POST') return send(res, 201, hub.brainPropose(human, sid, body));
             if (rest.length === 3 && method === 'POST' && (rest[2] === 'keep' || rest[2] === 'drop')) {
               hub.brainDecide(sid, rest[1], rest[2] === 'keep' ? 'kept' : 'dropped');
+              await deliverInBackground(hub);
               return send(res, 200, { ok: true });
             }
           }
           if (rest[0] === 'attachments' && rest[1] && method === 'GET') return send(res, 200, hub.getAttachment(sid, rest[1]));
           if (rest[0] === 'posts') {
-            if (rest.length === 1 && method === 'POST') return send(res, 201, hub.post(human, sid, body));
+            if (rest.length === 1 && method === 'POST') {
+              const out = hub.post(human, sid, body);
+              await deliverInBackground(hub);
+              return send(res, 201, out);
+            }
             const pid = rest[1];
             if (rest.length === 2 && method === 'GET') return send(res, 200, hub.getPost(sid, pid));
             if (rest.length === 3 && method === 'POST') {
-              if (rest[2] === 'reply') return send(res, 201, hub.reply(human, sid, pid, body.body));
+              if (rest[2] === 'reply') {
+                const out = hub.reply(human, sid, pid, body.body);
+                await deliverInBackground(hub);
+                return send(res, 201, out);
+              }
               if (rest[2] === 'promote') return send(res, 200, hub.promote(sid, pid, body.promoted !== false));
-              if (rest[2] === 'complete') return send(res, 200, hub.complete(human, sid, pid, body.result));
+              if (rest[2] === 'complete') {
+                const out = hub.complete(human, sid, pid, body.result);
+                await deliverInBackground(hub);
+                return send(res, 200, out);
+              }
             }
           }
         }
+        if (parts[0] === 'deliveries' && parts.length === 1 && method === 'GET')
+          return send(res, 200, { deliveries: hub.deliveries(null, Number(url.searchParams.get('limit') ?? 50)) });
         return send(res, 404, { error: 'Not found.' });
       }
 
@@ -200,14 +258,23 @@ if (isMain) {
     }
   }
   const hub = new Hub(dbPath);
-  const sweep = () => {
+  hub.githubToken = process.env.STARBRIDGE_GITHUB_TOKEN || undefined;
+  const sweep = async () => {
     const { deleted } = hub.sweep();
     if (deleted) console.log(`swept ${deleted} expired post(s)`);
+    try {
+      await deliverDue(hub, { limit: 50 });
+    } catch (e) {
+      console.error('webhook drain failed', e);
+    }
   };
-  sweep();
-  setInterval(sweep, 60_000).unref();
+  void sweep();
+  setInterval(() => { void sweep(); }, 60_000).unref();
   const port = Number(process.env.PORT ?? 8787);
-  createApp(hub, { adminToken, allowUrlKeys: process.env.STARBRIDGE_ALLOW_URL_KEYS === '1' }).listen(port, () => {
+  createApp(hub, {
+    adminToken, allowUrlKeys: process.env.STARBRIDGE_ALLOW_URL_KEYS === '1',
+    cronSecret: process.env.CRON_SECRET,
+  }).listen(port, () => {
     console.log(`Starbridge on http://localhost:${port}`);
     console.log(`  MCP endpoint: http://localhost:${port}/mcp`);
     console.log(`  Web view:     http://localhost:${port}/  (admin token in ${process.env.STARBRIDGE_ADMIN_TOKEN ? 'STARBRIDGE_ADMIN_TOKEN' : resolve(dirname(dbPath), '.admin-token')})`);

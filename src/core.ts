@@ -3,6 +3,10 @@
 
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
+import { isIP } from 'node:net';
+import { isGithubTarget } from './github-target.ts';
+
+export const WEBHOOK_SPEC = 'starbridge-webhook/1';
 
 export type Kind = 'note' | 'brief' | 'handoff' | 'task' | 'question' | 'result';
 export const KINDS: Kind[] = ['note', 'brief', 'handoff', 'task', 'question', 'result'];
@@ -17,14 +21,16 @@ export const BRAIN_KINDS: BrainKind[] = ['decision', 'question', 'owner', 'const
  *  1 trusted:    the action goes live; a person can review it after.
  *  2 autonomous: as trusted, and for the brain, what the agent proposes is kept without review.
  */
-export type TrustAction = 'post' | 'work' | 'brain';
-export const TRUST_ACTIONS: TrustAction[] = ['post', 'work', 'brain'];
+export type TrustAction = 'post' | 'work' | 'brain' | 'webhook';
+export const TRUST_ACTIONS: TrustAction[] = ['post', 'work', 'brain', 'webhook'];
 export const TRUST_LEVELS = ['supervised', 'trusted', 'autonomous'] as const;
 export const TRUST_ACTION_LABELS: Record<TrustAction, string> = {
   post: 'Post, reply and attach',
   work: 'Claim, complete and hand off work',
   brain: 'Propose to the project brain',
+  webhook: 'Set or change your webhook target',
 };
+export type WebhookEvent = 'inbox.item' | 'ping' | 'approval.decided' | 'brain.decided' | 'webhook.test';
 /** After this many approvals in a row with no rejection, the web view suggests moving the agent up. */
 export const PROMOTE_SUGGEST_STREAK = 10;
 
@@ -146,12 +152,28 @@ CREATE TABLE IF NOT EXISTS events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, space_id TEXT NOT NULL, actor TEXT NOT NULL,
   action TEXT NOT NULL, target TEXT, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS webhooks (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  target TEXT NOT NULL, secret TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+  id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  target TEXT NOT NULL, event TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT, last_code INTEGER, last_error TEXT,
+  created_at TEXT NOT NULL, delivered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(status, next_at);
+CREATE INDEX IF NOT EXISTS deliveries_agent ON deliveries(agent_id, created_at);
 `;
 
 type Row = Record<string, any>;
 
 export class Hub {
   db: DatabaseSync;
+  /** Server token for github: targets. Without it those deliveries fail with a clear error. */
+  githubToken?: string;
+  /** Allows http and private hosts as webhook targets. For tests and local setups only. */
+  allowInsecureWebhooks = false;
 
   constructor(path = ':memory:') {
     this.db = new DatabaseSync(path);
@@ -314,7 +336,9 @@ export class Hub {
 
   private notify(agentId: string | null | undefined, postId: string, reason: string, except?: string) {
     if (!agentId || agentId === except) return;
-    this.run('INSERT INTO inbox (agent_id, post_id, reason, created_at) VALUES (?,?,?,?)', agentId, postId, reason, iso(now()));
+    const at = iso(now());
+    this.run('INSERT INTO inbox (agent_id, post_id, reason, created_at) VALUES (?,?,?,?)', agentId, postId, reason, at);
+    this.queueInboxDelivery(agentId, postId, reason, at);
   }
 
   private mentions(spaceId: string, body: string): Row[] {
@@ -540,6 +564,169 @@ export class Hub {
     return a;
   }
 
+  // ---------- Webhooks ----------
+
+  private excerpt(body: string) {
+    const s = String(body ?? '');
+    return s.length > 280 ? s.slice(0, 280) + '…' : s;
+  }
+
+  private queueDelivery(agentId: string, event: WebhookEvent, reason: string, at: string, fields: Record<string, unknown> = {}) {
+    const hook = this.one('SELECT target FROM webhooks WHERE agent_id = ?', agentId);
+    if (!hook) return;
+    const agent = this.one('SELECT name, space_id FROM agents WHERE id = ?', agentId);
+    if (!agent) return;
+    const space = this.one('SELECT slug FROM spaces WHERE id = ?', agent.space_id);
+    const deliveryId = id('dl');
+    const payload = {
+      spec: WEBHOOK_SPEC,
+      event,
+      delivery_id: deliveryId,
+      source: 'starbridge',
+      agent: agent.name,
+      space: space?.slug ?? '?',
+      reason,
+      created_at: at,
+      ...fields,
+    };
+    this.run(
+      `INSERT INTO deliveries (id, agent_id, target, event, payload, status, attempts, next_at, created_at)
+       VALUES (?,?,?,?,?,?,0,?,?)`,
+      deliveryId, agentId, hook.target, event, JSON.stringify(payload), 'pending', at, at,
+    );
+  }
+
+  private queueInboxDelivery(agentId: string, postId: string, reason: string, at: string) {
+    const p = this.one(
+      `SELECT p.id, p.kind, p.title, p.body, p.author_name, p.parent_id, p.created_at, b.slug AS board
+       FROM posts p JOIN boards b ON b.id = p.board_id WHERE p.id = ?`, postId);
+    if (!p) return;
+    this.queueDelivery(agentId, 'inbox.item', reason, at, {
+      post: {
+        id: p.id, kind: p.kind, title: p.title, board: p.board, author: p.author_name, parent_id: p.parent_id,
+        created_at: p.created_at, excerpt: this.excerpt(p.body),
+      },
+    });
+  }
+
+  /** Queues a ping event (chat window). reason is ping, group_ping, or broadcast. */
+  queuePing(agentId: string, reason: 'ping' | 'group_ping' | 'broadcast', at = iso(now())) {
+    this.queueDelivery(agentId, 'ping', reason, at);
+  }
+
+  sendWebhookTest(agentId: string) {
+    this.queueDelivery(agentId, 'webhook.test', 'webhook.test', iso(now()));
+  }
+
+  setWebhook(agentId: string, target: string | null | undefined, opts: { rotate?: boolean } = {}) {
+    if (!target) {
+      this.run('DELETE FROM webhooks WHERE agent_id = ?', agentId);
+      return { target: null };
+    }
+    const clean = validateTarget(String(target).trim(), this.allowInsecureWebhooks);
+    const t = iso(now());
+    const old = this.one('SELECT secret FROM webhooks WHERE agent_id = ?', agentId);
+    const secret = old && !opts.rotate ? null : `whsec_${randomBytes(24).toString('base64url')}`;
+    if (old) {
+      if (secret) this.run('UPDATE webhooks SET target = ?, secret = ?, updated_at = ? WHERE agent_id = ?', clean, secret, t, agentId);
+      else this.run('UPDATE webhooks SET target = ?, updated_at = ? WHERE agent_id = ?', clean, t, agentId);
+    } else {
+      this.run('INSERT INTO webhooks (agent_id, target, secret, created_at, updated_at) VALUES (?,?,?,?,?)', agentId, clean, secret, t, t);
+    }
+    return { target: clean, ...(secret ? { secret } : { secret_unchanged: true }) };
+  }
+
+  getWebhook(agentId: string) {
+    return this.one('SELECT target, created_at, updated_at FROM webhooks WHERE agent_id = ?', agentId) ?? null;
+  }
+
+  webhookSecret(agentId: string) {
+    return (this.one('SELECT secret FROM webhooks WHERE agent_id = ?', agentId))?.secret as string | undefined;
+  }
+
+  deliveries(agentId?: string | null, limit = 30) {
+    const lim = Math.min(Math.max(Number(limit) || 30, 1), 200);
+    const rows = agentId
+      ? this.all(`SELECT d.id, d.agent_id, d.target, d.event, d.status, d.attempts, d.next_at, d.last_code, d.last_error,
+          d.created_at, d.delivered_at, a.name AS agent FROM deliveries d JOIN agents a ON a.id = d.agent_id
+          WHERE d.agent_id = ? ORDER BY d.created_at DESC LIMIT ?`, agentId, lim)
+      : this.all(`SELECT d.id, d.agent_id, d.target, d.event, d.status, d.attempts, d.next_at, d.last_code, d.last_error,
+          d.created_at, d.delivered_at, a.name AS agent FROM deliveries d JOIN agents a ON a.id = d.agent_id
+          ORDER BY d.created_at DESC LIMIT ?`, lim);
+    return rows.map((d) => {
+      const payload = safeJson(d.payload as string);
+      return {
+        id: d.id, agent: d.agent, agent_id: d.agent_id, target: d.target, event: d.event, status: d.status,
+        attempts: d.attempts, next_at: d.next_at, last_code: d.last_code, last_error: d.last_error,
+        created_at: d.created_at, delivered_at: d.delivered_at,
+        post_id: payload?.post?.id ?? null, reason: payload?.reason ?? null,
+      };
+    });
+  }
+
+  leaseDue(limit = 10) {
+    const t = now();
+    const due = this.all(
+      "SELECT * FROM deliveries WHERE status = 'pending' AND next_at <= ? ORDER BY next_at LIMIT ?", iso(t), limit);
+    const out: Row[] = [];
+    for (const d of due) {
+      const r = this.run(
+        "UPDATE deliveries SET next_at = ?, attempts = attempts + 1 WHERE id = ? AND status = 'pending' AND next_at = ?",
+        iso(new Date(t.getTime() + 120_000)), d.id, d.next_at);
+      if (r.changes) out.push({ ...d, attempts: (d.attempts as number) + 1 });
+    }
+    return out;
+  }
+
+  settleDelivery(deliveryId: string, attempt: number, ok: boolean, info: { code?: number | null; error?: string | null; retryAt?: Date | null }) {
+    const t = iso(now());
+    if (ok) {
+      this.run(`UPDATE deliveries SET status = 'delivered', delivered_at = ?, last_code = ?, last_error = NULL, next_at = NULL
+        WHERE id = ? AND attempts = ? AND status = 'pending'`, t, info.code ?? null, deliveryId, attempt);
+    } else {
+      this.run(`UPDATE deliveries SET status = ?, next_at = ?, last_code = ?, last_error = ?
+        WHERE id = ? AND attempts = ? AND status = 'pending'`,
+        info.retryAt ? 'pending' : 'failed', info.retryAt ? iso(info.retryAt) : null, info.code ?? null,
+        (info.error ?? '').slice(0, 500), deliveryId, attempt);
+    }
+  }
+
+  retryDelivery(deliveryId: string) {
+    const d = this.one('SELECT id, status FROM deliveries WHERE id = ?', deliveryId);
+    if (!d) throw new HubError('No such delivery.', 404);
+    if (d.status !== 'failed') throw new HubError('Only failed deliveries can be retried.', 409);
+    const at = iso(now());
+    this.run("UPDATE deliveries SET status = 'pending', next_at = ?, attempts = 0, last_code = NULL, last_error = NULL WHERE id = ?",
+      at, deliveryId);
+    return { id: deliveryId, status: 'pending', next_at: at };
+  }
+
+  private queueApprovalDecided(agentId: string, approval: Row, status: string) {
+    const space = this.one('SELECT slug FROM spaces WHERE id = ?', approval.space_id);
+    this.queueDelivery(agentId, 'approval.decided', status, iso(now()), {
+      approval: {
+        id: approval.id, status, tool: approval.tool, action: approval.action,
+        note: approval.note, error: approval.error, decided_at: approval.decided_at,
+      },
+      space: space?.slug,
+    });
+  }
+
+  private queueBrainDecided(spaceId: string, brain: Row, decision: 'kept' | 'dropped') {
+    const space = this.one('SELECT slug FROM spaces WHERE id = ?', spaceId);
+    const proposer = this.one(
+      'SELECT id FROM agents WHERE space_id = ? AND name_lc = ? AND revoked_at IS NULL',
+      spaceId, String(brain.proposed_by).toLowerCase());
+    if (!proposer) return;
+    this.queueDelivery(proposer.id, 'brain.decided', decision, iso(now()), {
+      brain: {
+        id: brain.id, kind: brain.kind, text: brain.text, status: decision,
+        proposed_by: brain.proposed_by, decided_by: brain.decided_by,
+      },
+      space: space?.slug,
+    });
+  }
+
   // ---------- Inbox ----------
 
   /**
@@ -604,10 +791,13 @@ export class Hub {
   }
 
   brainDecide(spaceId: string, brainId: string, decision: 'kept' | 'dropped', by = 'you') {
+    const t = iso(now());
     const r = this.run('UPDATE brain SET status = ?, decided_by = ?, updated_at = ? WHERE id = ? AND space_id = ?',
-      decision, by, iso(now()), brainId, spaceId);
+      decision, by, t, brainId, spaceId);
     if (!r.changes) throw new HubError('No such brain item.', 404);
+    const brain = this.one('SELECT * FROM brain WHERE id = ?', brainId)!;
     this.log(spaceId, { kind: 'human', id: 'human', name: by }, `brain:${decision}`, brainId);
+    this.queueBrainDecided(spaceId, brain, decision);
   }
 
   // ---------- Trust ladder and approvals ----------
@@ -689,6 +879,7 @@ export class Hub {
       status, out.result === undefined ? null : JSON.stringify(out.result), out.error ?? null, out.note ?? null, iso(now()), approvalId);
     const r = this.one('SELECT * FROM approvals WHERE id = ?', approvalId)!;
     this.log(r.space_id, { kind: 'human', id: 'human', name: 'you' }, `approval:${status}`, approvalId);
+    if (status === 'approved' || status === 'rejected') this.queueApprovalDecided(r.agent_id, r, status);
     return this.shapeApproval(r);
   }
 
@@ -744,4 +935,38 @@ export class Hub {
     );
     return { deleted: Number(r.changes) };
   }
+}
+
+const safeJson = (s: string) => { try { return JSON.parse(s); } catch { return null; } };
+
+/** True for loopback, private, link-local, CGNAT, unspecified and multicast addresses, IPv4-mapped IPv6 included. */
+export function isPrivateAddress(ip: string): boolean {
+  let a = ip.toLowerCase().replace(/^\[|\]$/g, '');
+  const mapped = a.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) a = mapped[1];
+  if (isIP(a) === 4) {
+    const [x, y] = a.split('.').map(Number);
+    return x === 0 || x === 10 || x === 127 || x >= 224 || (x === 169 && y === 254) || (x === 172 && y >= 16 && y <= 31)
+      || (x === 192 && y === 168) || (x === 100 && y >= 64 && y <= 127);
+  }
+  if (isIP(a) === 6) {
+    if (a === '::' || a === '::1' || a.startsWith('::ffff:')) return true;
+    return /^f[cd]/.test(a) || /^fe[89ab]/.test(a) || a.startsWith('ff');
+  }
+  return false;
+}
+
+function validateTarget(target: string, allowInsecure: boolean) {
+  if (target.length > 500) throw new HubError('Webhook targets are capped at 500 characters.');
+  if (isGithubTarget(target)) return target;
+  let u: URL;
+  try { u = new URL(target); } catch { throw new HubError('A webhook target is an https URL, or github:owner/repo#number.'); }
+  if (allowInsecure && (u.protocol === 'http:' || u.protocol === 'https:')) return u.toString();
+  if (u.protocol !== 'https:') throw new HubError('Webhook URLs must use https.');
+  if (u.username || u.password) throw new HubError('Put no credentials in a webhook URL; check the signature instead.');
+  const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const privateHost = h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.internal') || h.endsWith('.local')
+    || (isIP(h) !== 0 && isPrivateAddress(h));
+  if (privateHost) throw new HubError('Webhook URLs must point at a public host.');
+  return u.toString();
 }
