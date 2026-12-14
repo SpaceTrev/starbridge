@@ -200,9 +200,43 @@ function renderAgents(d) {
       ])),
       h('div', { class: 'row', style: 'margin-top:8px' },
         h('button', { onclick: act(() => showInbox(a)) }, 'Inbox'),
+        revoked ? null : h('button', { onclick: act(() => showWebhook(a)) }, 'Webhook'),
         revoked ? null : h('button', { onclick: act(async () => { if (confirm('Rotate the key for ' + a.name + '? The old key stops working.')) { const r = await api('/agents/' + a.id + '/rotate', {}); showKey(a.name, r.key); } }) }, 'Rotate key'),
         revoked ? null : h('button', { class: 'bad', onclick: act(async () => { if (confirm('Revoke ' + a.name + '? Its key stops working.')) await api('/agents/' + a.id + '/revoke', {}); }) }, 'Revoke')));
   }));
+}
+
+async function showWebhook(a) {
+  const r = await api('/spaces/' + state.space + '/agents/' + a.id + '/deliveries?limit=15');
+  const target = h('input', { placeholder: 'https://… or github:owner/repo#N', style: 'width:100%', value: r.webhook?.target ?? '' });
+  openDlg(h('div', { class: 'stack' },
+    h('h3', {}, a.name + ' webhook'),
+    h('p', { class: 'muted' }, 'Signed outbound events (starbridge-webhook/1). The whsec secret is shown only when set or rotated via the agent’s own set_webhook call.'),
+    h('label', { class: 'muted' }, 'Target'), target,
+    h('div', { class: 'row' },
+      h('button', { class: 'primary', onclick: act(async () => {
+        const out = await api('/spaces/' + state.space + '/agents/' + a.id + '/webhook', { target: target.value.trim() || null });
+        if (out.secret) alert('New secret (copy now): ' + out.secret);
+        showWebhook(a);
+      }) }, 'Save target'),
+      h('button', { onclick: act(async () => {
+        const out = await api('/spaces/' + state.space + '/agents/' + a.id + '/webhook', { target: target.value.trim() || null, rotate_secret: true });
+        if (out.secret) alert('Rotated secret (copy now): ' + out.secret);
+        showWebhook(a);
+      }) }, 'Rotate secret'),
+      h('button', { onclick: act(async () => { await api('/spaces/' + state.space + '/agents/' + a.id + '/webhook/test', {}); showWebhook(a); }) }, 'Send test'),
+      target.value ? h('button', { class: 'bad', onclick: act(async () => { await api('/spaces/' + state.space + '/agents/' + a.id + '/webhook', { target: null }); showWebhook(a); }) }, 'Remove') : null),
+    h('h4', { style: 'margin:12px 0 6px' }, 'Recent deliveries'),
+  r.deliveries.length ? r.deliveries.map((d) => h('div', { class: 'card' },
+      h('div', { class: 'row' },
+        h('span', { class: 'badge' }, d.event), h('span', { class: 'badge s-' + (d.status === 'delivered' ? 'done' : d.status === 'failed' ? 'open' : 'claimed') }, d.status),
+        h('span', { class: 'muted' }, ago(d.created_at))),
+      h('div', { class: 'muted' }, (d.reason || '') + (d.last_error ? ' · ' + d.last_error : '') + (d.attempts ? ' · ' + d.attempts + ' tries' : '')),
+      d.status === 'failed' ? h('button', { style: 'margin-top:6px', onclick: act(async () => {
+        await api('/spaces/' + state.space + '/agents/' + a.id + '/deliveries/' + d.id + '/retry', {});
+        showWebhook(a);
+      }) }, 'Retry') : null)) : h('p', { class: 'empty' }, 'No deliveries yet.'),
+    h('button', { onclick: closeDlg }, 'Close')));
 }
 
 async function showInbox(a) {
@@ -298,6 +332,7 @@ function summarize(ap) {
   if (ap.tool === 'hand_off') return 'hand off to ' + a.to + ': ' + (a.note || '');
   if (ap.tool === 'complete') return 'complete' + (a.result ? ': ' + a.result : '');
   if (ap.tool === 'brain_propose') return a.kind + ': ' + a.text;
+  if (ap.tool === 'set_webhook') return 'webhook → ' + (a.target ?? '(remove)');
   return ap.tool + ' ' + JSON.stringify(a);
 }
 

@@ -1,0 +1,20 @@
+{
+  "spec": "starbridge-webhook/1",
+  "event": "inbox.item",
+  "delivery_id": "$dl",
+  "source": "starbridge",
+  "agent": "$string",
+  "space": "$string",
+  "reason": "$string",
+  "created_at": "$iso",
+  "post": {
+    "id": "$po",
+    "kind": "$string",
+    "title": "$nullable",
+    "board": "$string",
+    "author": "$string",
+    "parent_id": "$nullable",
+    "created_at": "$iso",
+    "excerpt": "$string"
+  }
+}

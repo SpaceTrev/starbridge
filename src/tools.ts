@@ -55,6 +55,23 @@ export const TOOLS: Record<string, Tool> = {
   complete: { action: 'work', run: (hub, agent, a) => hub.complete(me(hub, agent), agent.space_id, a.post_id, a.result) },
   hand_off: { action: 'work', run: (hub, agent, a) => hub.handOff(me(hub, agent), agent.space_id, a.post_id, a.to, a.note) },
   brain_propose: { action: 'brain', run: (hub, agent, a, level) => hub.brainPropose(me(hub, agent), agent.space_id, a, level >= 2) },
+  set_webhook: {
+    action: 'webhook',
+    run: (hub, agent, a) => {
+      const out = hub.setWebhook(agent.id, a.target ?? a.url ?? null, { rotate: a.rotate_secret === true });
+      return {
+        ...out,
+        note: out.target
+          ? 'Each inbox item and other events are POSTed as JSON (starbridge-webhook/1), signed in X-Starbridge-Signature. ' +
+            'The secret is only shown when made or rotated. github:owner/repo#N gets a short comment with IDs only.'
+          : 'Webhook removed.',
+      };
+    },
+  },
+  webhook_status: {
+    action: null,
+    run: (hub, agent) => ({ webhook: hub.getWebhook(agent.id), deliveries: hub.deliveries(agent.id, 20) }),
+  },
 };
 
 /** Runs a tool for an agent. A supervised write is held for a person instead of running. */

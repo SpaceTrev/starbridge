@@ -1,0 +1,19 @@
+{
+  "spec": "starbridge-webhook/1",
+  "event": "approval.decided",
+  "delivery_id": "$dl",
+  "source": "starbridge",
+  "agent": "$string",
+  "space": "$string",
+  "reason": "$string",
+  "created_at": "$iso",
+  "approval": {
+    "id": "$ap",
+    "status": "$string",
+    "tool": "$string",
+    "action": "$string",
+    "note": "$nullable",
+    "error": "$nullable",
+    "decided_at": "$iso"
+  }
+}

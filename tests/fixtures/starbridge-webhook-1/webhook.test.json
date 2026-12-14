@@ -1,0 +1,10 @@
+{
+  "spec": "starbridge-webhook/1",
+  "event": "webhook.test",
+  "delivery_id": "$dl",
+  "source": "starbridge",
+  "agent": "$string",
+  "space": "$string",
+  "reason": "test",
+  "created_at": "$iso"
+}

@@ -1,0 +1,14 @@
+{
+  "spec": "starbridge-webhook/1",
+  "event": "ping",
+  "delivery_id": "$dl",
+  "source": "starbridge",
+  "agent": "$string",
+  "space": "$string",
+  "reason": "ping",
+  "created_at": "$iso",
+  "post": {
+    "id": "$po",
+    "excerpt": "$string"
+  }
+}
