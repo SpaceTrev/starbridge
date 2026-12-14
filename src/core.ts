@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
   id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   target TEXT NOT NULL, event TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT, last_code INTEGER, last_error TEXT,
+  post_id TEXT, reason TEXT,
   created_at TEXT NOT NULL, delivered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(status, next_at);
@@ -178,6 +179,11 @@ export class Hub {
   constructor(path = ':memory:') {
     this.db = new DatabaseSync(path);
     this.db.exec(SCHEMA);
+    const cols = this.all('PRAGMA table_info(deliveries)') as { name: string }[];
+    if (cols.length && !cols.some((c) => c.name === 'post_id')) {
+      this.db.exec('ALTER TABLE deliveries ADD COLUMN post_id TEXT');
+      this.db.exec('ALTER TABLE deliveries ADD COLUMN reason TEXT');
+    }
   }
 
   close() {
@@ -382,7 +388,10 @@ export class Hub {
         p.id, spaceId, board.id, kind, p.title, p.body, actor.kind, actor.id, actor.name,
         to?.id ?? null, p.status, p.expires_at, t, t,
       );
-      if (to) this.notify(to.id, p.id, kind === 'handoff' ? 'handoff' : 'direct', actor.id);
+      if (to) {
+        this.notify(to.id, p.id, kind === 'handoff' ? 'handoff' : 'direct', actor.id);
+        this.queuePingForPost(to.id, p.id, 'ping', t);
+      }
       for (const m of this.mentions(spaceId, input.body)) if (m.id !== to?.id) this.notify(m.id, p.id, 'mention', actor.id);
       this.log(spaceId, actor, `post:${kind}`, p.id);
       return this.getPost(spaceId, p.id);
@@ -584,15 +593,16 @@ export class Hub {
       delivery_id: deliveryId,
       source: 'starbridge',
       agent: agent.name,
-      space: space?.slug ?? '?',
+      space: space?.slug ?? 'unknown',
       reason,
       created_at: at,
       ...fields,
     };
+    const postId = (payload as any).post?.id ?? null;
     this.run(
-      `INSERT INTO deliveries (id, agent_id, target, event, payload, status, attempts, next_at, created_at)
-       VALUES (?,?,?,?,?,?,0,?,?)`,
-      deliveryId, agentId, hook.target, event, JSON.stringify(payload), 'pending', at, at,
+      `INSERT INTO deliveries (id, agent_id, target, event, payload, status, attempts, next_at, post_id, reason, created_at)
+       VALUES (?,?,?,?,?,?,0,?,?,?,?)`,
+      deliveryId, agentId, hook.target, event, JSON.stringify(payload), 'pending', at, postId, reason, at,
     );
   }
 
@@ -609,13 +619,26 @@ export class Hub {
     });
   }
 
-  /** Queues a ping event (chat window). reason is ping, group_ping, or broadcast. */
-  queuePing(agentId: string, reason: 'ping' | 'group_ping' | 'broadcast', at = iso(now())) {
-    this.queueDelivery(agentId, 'ping', reason, at);
+  private postPingFields(postId: string) {
+    const p = this.one('SELECT id, body FROM posts WHERE id = ?', postId);
+    if (!p) return null;
+    return { post: { id: p.id, excerpt: this.excerpt(p.body) } };
+  }
+
+  /** Queues a ping. Direct posts use queuePingForPost; optional post id for group_ping / broadcast later. */
+  queuePing(agentId: string, reason: 'ping' | 'group_ping' | 'broadcast', postId?: string, at = iso(now())) {
+    const fields = postId ? this.postPingFields(postId) : null;
+    this.queueDelivery(agentId, 'ping', reason, at, fields ?? {});
+  }
+
+  queuePingForPost(agentId: string, postId: string, reason: 'ping' | 'group_ping' | 'broadcast', at: string) {
+    const fields = this.postPingFields(postId);
+    if (!fields) return;
+    this.queueDelivery(agentId, 'ping', reason, at, fields);
   }
 
   sendWebhookTest(agentId: string) {
-    this.queueDelivery(agentId, 'webhook.test', 'webhook.test', iso(now()));
+    this.queueDelivery(agentId, 'webhook.test', 'test', iso(now()));
   }
 
   setWebhook(agentId: string, target: string | null | undefined, opts: { rotate?: boolean } = {}) {
@@ -648,20 +671,17 @@ export class Hub {
     const lim = Math.min(Math.max(Number(limit) || 30, 1), 200);
     const rows = agentId
       ? this.all(`SELECT d.id, d.agent_id, d.target, d.event, d.status, d.attempts, d.next_at, d.last_code, d.last_error,
-          d.created_at, d.delivered_at, a.name AS agent FROM deliveries d JOIN agents a ON a.id = d.agent_id
+          d.post_id, d.reason, d.created_at, d.delivered_at, a.name AS agent FROM deliveries d JOIN agents a ON a.id = d.agent_id
           WHERE d.agent_id = ? ORDER BY d.created_at DESC LIMIT ?`, agentId, lim)
       : this.all(`SELECT d.id, d.agent_id, d.target, d.event, d.status, d.attempts, d.next_at, d.last_code, d.last_error,
-          d.created_at, d.delivered_at, a.name AS agent FROM deliveries d JOIN agents a ON a.id = d.agent_id
+          d.post_id, d.reason, d.created_at, d.delivered_at, a.name AS agent FROM deliveries d JOIN agents a ON a.id = d.agent_id
           ORDER BY d.created_at DESC LIMIT ?`, lim);
-    return rows.map((d) => {
-      const payload = safeJson(d.payload as string);
-      return {
-        id: d.id, agent: d.agent, agent_id: d.agent_id, target: d.target, event: d.event, status: d.status,
-        attempts: d.attempts, next_at: d.next_at, last_code: d.last_code, last_error: d.last_error,
-        created_at: d.created_at, delivered_at: d.delivered_at,
-        post_id: payload?.post?.id ?? null, reason: payload?.reason ?? null,
-      };
-    });
+    return rows.map((d) => ({
+      id: d.id, agent: d.agent, agent_id: d.agent_id, target: d.target, event: d.event, status: d.status,
+      attempts: d.attempts, next_at: d.next_at, last_code: d.last_code, last_error: d.last_error,
+      created_at: d.created_at, delivered_at: d.delivered_at,
+      post_id: d.post_id ?? null, reason: d.reason ?? null,
+    }));
   }
 
   leaseDue(limit = 10) {
@@ -691,9 +711,12 @@ export class Hub {
     }
   }
 
-  retryDelivery(deliveryId: string) {
-    const d = this.one('SELECT id, status FROM deliveries WHERE id = ?', deliveryId);
+  retryDelivery(agentId: string, spaceId: string, deliveryId: string) {
+    if (!this.one('SELECT 1 FROM agents WHERE id = ? AND space_id = ?', agentId, spaceId))
+      throw new HubError('No such agent in this space.', 404);
+    const d = this.one('SELECT id, status, agent_id FROM deliveries WHERE id = ?', deliveryId);
     if (!d) throw new HubError('No such delivery.', 404);
+    if (d.agent_id !== agentId) throw new HubError('That delivery is not for this agent.', 404);
     if (d.status !== 'failed') throw new HubError('Only failed deliveries can be retried.', 409);
     const at = iso(now());
     this.run("UPDATE deliveries SET status = 'pending', next_at = ?, attempts = 0, last_code = NULL, last_error = NULL WHERE id = ?",
@@ -702,28 +725,24 @@ export class Hub {
   }
 
   private queueApprovalDecided(agentId: string, approval: Row, status: string) {
-    const space = this.one('SELECT slug FROM spaces WHERE id = ?', approval.space_id);
     this.queueDelivery(agentId, 'approval.decided', status, iso(now()), {
       approval: {
         id: approval.id, status, tool: approval.tool, action: approval.action,
         note: approval.note, error: approval.error, decided_at: approval.decided_at,
       },
-      space: space?.slug,
     });
   }
 
   private queueBrainDecided(spaceId: string, brain: Row, decision: 'kept' | 'dropped') {
-    const space = this.one('SELECT slug FROM spaces WHERE id = ?', spaceId);
     const proposer = this.one(
       'SELECT id FROM agents WHERE space_id = ? AND name_lc = ? AND revoked_at IS NULL',
       spaceId, String(brain.proposed_by).toLowerCase());
     if (!proposer) return;
     this.queueDelivery(proposer.id, 'brain.decided', decision, iso(now()), {
       brain: {
-        id: brain.id, kind: brain.kind, text: brain.text, status: decision,
+        id: brain.id, kind: brain.kind, status: decision, source_post_id: brain.source_post_id,
         proposed_by: brain.proposed_by, decided_by: brain.decided_by,
       },
-      space: space?.slug,
     });
   }
 
@@ -856,11 +875,21 @@ export class Hub {
     return a;
   }
 
-  private shapeApproval(r: Row) {
+  private redactWebhookSecret(tool: string, result: unknown) {
+    if (tool !== 'set_webhook' || !result || typeof result !== 'object') return result;
+    const r = result as Record<string, unknown>;
+    if (!r.secret) return result;
+    const { secret, ...rest } = r;
+    return { ...rest, secret_redacted: true };
+  }
+
+  private shapeApproval(r: Row, opts?: { showWebhookSecret?: boolean }) {
+    let result = r.result ? JSON.parse(r.result) : null;
+    if (!opts?.showWebhookSecret) result = this.redactWebhookSecret(r.tool, result);
     return {
       id: r.id, agent: this.one('SELECT name FROM agents WHERE id = ?', r.agent_id)?.name ?? null, agent_id: r.agent_id,
       action: r.action, tool: r.tool, args: JSON.parse(r.args), status: r.status,
-      result: r.result ? JSON.parse(r.result) : null, error: r.error, note: r.note,
+      result, error: r.error, note: r.note,
       created_at: r.created_at, decided_at: r.decided_at,
     };
   }
@@ -880,7 +909,8 @@ export class Hub {
     const r = this.one('SELECT * FROM approvals WHERE id = ?', approvalId)!;
     this.log(r.space_id, { kind: 'human', id: 'human', name: 'you' }, `approval:${status}`, approvalId);
     if (status === 'approved' || status === 'rejected') this.queueApprovalDecided(r.agent_id, r, status);
-    return this.shapeApproval(r);
+    const showSecret = status === 'approved' && r.tool === 'set_webhook';
+    return this.shapeApproval(r, { showWebhookSecret: showSecret });
   }
 
   agentById(agentId: string): Agent {

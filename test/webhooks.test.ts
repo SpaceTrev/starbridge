@@ -9,7 +9,7 @@ import { Hub, WEBHOOK_SPEC, isPrivateAddress } from '../src/core.ts';
 import { createApp } from '../src/server.ts';
 import { deliverDue, sign, RETRY_MINUTES } from '../src/webhooks.ts';
 import { verifyStarbridgeDelivery } from './fixture-receiver.ts';
-import { dispatch } from '../src/tools.ts';
+import { dispatch, decideApproval } from '../src/tools.ts';
 
 const ADMIN = 'sb_admin_webhook_test';
 const listen = async (s: Server) => { await new Promise<void>((r) => s.listen(0, r)); return `http://127.0.0.1:${(s.address() as AddressInfo).port}`; };
@@ -221,6 +221,32 @@ describe('webhooks', () => {
     }
   });
 
+  test('direct post to an agent queues ping with post id and excerpt', async () => {
+    hub.setWebhook(bobId, 'https://example.com/skip');
+    const post = await admin(`/spaces/${space}/posts`, { board: 'general', kind: 'note', to: 'Bob', body: 'ping me' });
+    const ping = hub.db.prepare(
+      "SELECT payload FROM deliveries WHERE agent_id = ? AND event = 'ping' ORDER BY created_at DESC LIMIT 1",
+    ).get(bobId) as { payload: string };
+    assert.ok(ping);
+    const p = JSON.parse(ping.payload);
+    assert.equal(p.reason, 'ping');
+    assert.equal(p.post.id, post.id);
+    assert.equal(p.post.excerpt, 'ping me');
+    assert.ok(hub.deliveries(bobId).some((d) => d.event === 'inbox.item' && d.reason === 'direct'));
+  });
+
+  test('approved set_webhook shows secret once; check_approvals redacts it', () => {
+    const h = new Hub(':memory:');
+    const sid = h.createSpace('Secrets').id;
+    const { agent } = h.createAgent(sid, 'Secrets', 'v', 0);
+    const held = dispatch(h, h.agentById(agent.id), 'set_webhook', { target: 'https://example.com/h' }) as any;
+    const out = decideApproval(h, sid, held.approval_id, true) as any;
+    assert.match(out.result.secret, /^whsec_/);
+    const listed = h.listApprovals(sid, { agentId: agent.id, status: 'approved' })[0] as any;
+    assert.equal(listed.result.secret_redacted, true);
+    assert.equal(listed.result.secret, undefined);
+  });
+
   test('supervised set_webhook is held for approval', () => {
     const h = new Hub(':memory:');
     const sid = h.createSpace('T').id;
@@ -255,6 +281,34 @@ describe('webhooks', () => {
         assert.equal(p.source, 'starbridge');
       }
     } finally { await close(r.server); hub.setWebhook(bobId, null); }
+  });
+
+  test('github comments use per-event formatters', async () => {
+    const gh = fakeGitHub();
+    const githubApi = await listen(gh.server);
+    try {
+      hub.githubToken = 'gh_test';
+      hub.setWebhook(bobId, 'github:o/r#99');
+      hub.sendWebhookTest(bobId);
+      await deliverDue(hub, { githubApi });
+      const c = gh.comments.find((x) => x.issue === 99)!;
+      assert.match(c.body, /^\[starbridge-test\]/);
+      assert.ok(!c.body.includes('[starbridge-inbox]'));
+    } finally {
+      hub.githubToken = undefined;
+      await close(gh.server);
+    }
+  });
+
+  test('admin retry rejects delivery for wrong agent', async () => {
+    const failed = hub.deliveries(bobId).find((d) => d.status === 'failed');
+    if (!failed) return;
+    const r = await fetch(`${base}/api/admin/spaces/${space}/agents/${aliceId}/deliveries/${failed.id}/retry`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ADMIN}`, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(r.status, 404);
   });
 
   test('admin deliveries list and retry', async () => {

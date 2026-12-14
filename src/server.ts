@@ -177,7 +177,7 @@ export function createApp(hub: Hub, opts: AppOptions): Server {
           }
           if (rest[0] === 'agents' && rest[2] === 'deliveries' && rest[4] === 'retry' && method === 'POST') {
             if (!hub.listAgents(sid).some((a) => a.id === rest[1])) throw new HubError('No such agent in this space.', 404);
-            send(res, 200, hub.retryDelivery(rest[3]));
+            send(res, 200, hub.retryDelivery(rest[1], sid, rest[3]));
             await deliverInBackground(hub);
             return;
           }

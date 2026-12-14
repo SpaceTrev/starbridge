@@ -6,7 +6,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { isPrivateAddress, type Hub } from './core.ts';
-import { parseGithubTarget, inboxLine } from './github-target.ts';
+import { parseGithubTarget, githubCommentLine } from './github-target.ts';
 
 /** Minutes to wait before each retry. After the last one the delivery is marked failed. */
 export const RETRY_MINUTES = [1, 5, 30, 120, 720];
@@ -79,7 +79,7 @@ async function send(hub: Hub, d: Record<string, any>, o: DeliverOptions): Promis
           authorization: `Bearer ${hub.githubToken}`, accept: 'application/vnd.github+json',
           'content-type': 'application/json', 'user-agent': 'starbridge-webhooks',
         },
-        body: JSON.stringify({ body: inboxLine(JSON.parse(d.payload)) }),
+        body: JSON.stringify({ body: githubCommentLine(JSON.parse(d.payload)) }),
       });
       await drop(r);
       return { ok: r.ok, code: r.status, error: r.ok ? undefined : `GitHub answered ${r.status}.` };

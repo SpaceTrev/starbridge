@@ -1,0 +1,18 @@
+{
+  "spec": "starbridge-webhook/1",
+  "event": "brain.decided",
+  "delivery_id": "$dl",
+  "source": "starbridge",
+  "agent": "$string",
+  "space": "$string",
+  "reason": "$string",
+  "created_at": "$iso",
+  "brain": {
+    "id": "$br",
+    "kind": "$string",
+    "status": "$string",
+    "source_post_id": "$nullable",
+    "proposed_by": "$string",
+    "decided_by": "$string"
+  }
+}
